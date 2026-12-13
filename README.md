@@ -1,8 +1,12 @@
-# InsightC OJ CLI
+# InsightC OJ CLI <img src="pics\logo.png" height="40" style="vertical-align: middle;">   
+
+
 
 ## 写在前面
 
-「知微-Insight-C」在线判题器的命令行对接工具。
+「知微-Insight-C」（版权所有 © 2007–2026 虔铭财）
+
+这款在线判题器的命令行对接工具。
 
 写正事之前先夹带点私货：我爱 ymc，我爱 lzy~ 也由衷佩服 y 老师的前端水准，尤其是那个调试演示器，丝滑程度绝对排得进我编程生涯用过的最佳工具前列。
 
@@ -13,6 +17,32 @@
 折腾归折腾，不过嘛：希望大家把它用在正道上。编程路上没有哪款工具能替代你自己的探索与思考，真正沉淀下来的知识才是谁也拿不走的财富。
 
 加油各位！学长衷心祝愿咱们 CS 专业的所有人学业有成，早日成为一名优秀的程序员。
+
+## 效果展示
+
+<div style="display: flex; justify-content: center; gap: 12px; text-align: center;">
+  <figure style="width: 45%; margin: 0;">
+    <img title="complete" src="pics\result1.png">
+    <figcaption style="color: #666; font-size: 14px;">AI纠错提交</figcaption>
+  </figure>
+  <figure style="width: 45%; margin: 0;">
+    <img title="due_time" src="pics\result2.png">
+    <figcaption style="color: #666; font-size: 14px;">拉取截止日期</figcaption>
+  </figure>
+  
+</div>
+<div style="display: flex; justify-content: center; gap: 12px; text-align: center;">
+  <figure style="width: 45%; margin: 0;">
+    <img title="complete" src="pics\problem.png">
+    <figcaption style="color: #666; font-size: 14px;">命令行拉取题目</figcaption>
+  </figure>
+  <figure style="width: 45%; margin: 0;">
+    <img title="due_time" src="pics\tasks.png">
+    <figcaption style="color: #666; font-size: 14px;">命令行拉取截止日期</figcaption>
+  </figure>
+  
+</div>
+
 ## 正式功能说明
 面向温州大学「知微 · InsightC」OJ 系统的无头命令行工具，基于 Python 3 标准库实现（**零第三方依赖**），封装了**查课程、查题集、拉取题面、提交代码、轮询评测结果**以及**机器可读的 `--json` 输出**。
 
