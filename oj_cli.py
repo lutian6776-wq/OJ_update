@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_BASE_URL = "https://10-14-10-45.webvpn.wzu.edu.cn"
-DEFAULT_SESSION_PATH = Path.home() / ".config" / "insightc-oj" / "session.json"
+TOOL_DIR = Path(__file__).resolve().parent
+DEFAULT_SESSION_PATH = TOOL_DIR / "session.json"
 DEFAULT_BSK_SCOPE = "oj"
 PENDING_STATUSES = {"PENDING", "JUDGING", "QUEUED", "COMPILING"}
 
@@ -95,6 +96,7 @@ class SessionStore:
                 "base_url": DEFAULT_BASE_URL,
                 "transport": "direct",
                 "bsk_scope": DEFAULT_BSK_SCOPE,
+                "bsk_browser": None,
                 "access_token": None,
                 "refresh_token": None,
                 "cookie": None,
@@ -108,6 +110,7 @@ class SessionStore:
             loaded.setdefault("base_url", DEFAULT_BASE_URL)
             loaded.setdefault("transport", "direct")
             loaded.setdefault("bsk_scope", DEFAULT_BSK_SCOPE)
+            loaded.setdefault("bsk_browser", None)
             loaded.setdefault("submit_tokens", {})
             return loaded
         except Exception as exc:
@@ -118,7 +121,10 @@ class SessionStore:
         tmp = self.path.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False, indent=2)
-        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+        try:
+            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
         tmp.replace(self.path)
 
     def get_submit_token(self, course_id: int, problem_set_id: int, problem_id: int) -> Optional[str]:
@@ -142,6 +148,7 @@ class OJClient:
         transport: Optional[str] = None,
         base_url: Optional[str] = None,
         bsk_scope: Optional[str] = None,
+        bsk_browser: Optional[str] = None,
         cookie: Optional[str] = None,
         timeout: float = 15.0,
     ) -> None:
@@ -151,6 +158,7 @@ class OJClient:
             base_url or os.environ.get("OJ_BASE_URL") or store.data.get("base_url") or DEFAULT_BASE_URL
         ).rstrip("/")
         self.bsk_scope = bsk_scope or os.environ.get("OJ_BSK_SCOPE") or store.data.get("bsk_scope") or DEFAULT_BSK_SCOPE
+        self.bsk_browser = bsk_browser or os.environ.get("OJ_BSK_BROWSER") or store.data.get("bsk_browser") or None
         self.cookie = cookie if cookie is not None else (os.environ.get("OJ_COOKIE") or store.data.get("cookie"))
         self.timeout = timeout
         self._bsk_context: Optional[str] = None
@@ -260,13 +268,15 @@ class OJClient:
 
     # ---- bsk browser transport ----
 
-    def _run_bsk(self, args: List[str], timeout: float = 30.0) -> Dict[str, Any]:
+    def _run_bsk(self, args: List[str], timeout: float = 30.0) -> Any:
         cmd = ["bsk"] + args
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
         except FileNotFoundError:
@@ -290,10 +300,28 @@ class OJClient:
                     except json.JSONDecodeError:
                         pass
             if isinstance(parsed, dict):
+                msg = parsed.get("message") or f"bsk exited with code {proc.returncode}"
+                raw_code = parsed.get("code")
+                msg_lower = msg.lower()
+                if not raw_code and (
+                    "ensure daemon is running" in msg_lower
+                    or ("daemon" in msg_lower and "breakaway" in msg_lower)
+                ):
+                    err_code = "bsk_daemon_unavailable"
+                else:
+                    err_code = f"bsk_{raw_code or 'error'}"
                 raise OJError(
-                    parsed.get("message") or f"bsk exited with code {proc.returncode}",
-                    code=f"bsk_{parsed.get('code', 'error')}",
+                    msg,
+                    code=err_code,
                     details=parsed,
+                )
+            combined_lower = (err or out).lower()
+            if "ensure daemon is running" in combined_lower or (
+                "daemon" in combined_lower and "breakaway" in combined_lower
+            ):
+                raise OJError(
+                    err or out or f"bsk daemon is unavailable (exit code {proc.returncode})",
+                    code="bsk_daemon_unavailable",
                 )
             raise OJError(
                 err or out or f"bsk exited with code {proc.returncode}",
@@ -307,18 +335,92 @@ class OJClient:
         except json.JSONDecodeError:
             return {"raw": out}
 
+    def _list_bsk_browsers(self) -> List[Dict[str, Any]]:
+        res = self._run_bsk(["browsers", "--json"], timeout=15.0)
+        if isinstance(res, list):
+            return [b for b in res if isinstance(b, dict)]
+        return []
+
+    def _resolve_bsk_browser(self) -> Optional[str]:
+        browsers = self._list_bsk_browsers()
+        summaries = [
+            {
+                "instance_id": b.get("instance_id"),
+                "browser_name": b.get("browser_name"),
+                "browser_version": b.get("browser_version"),
+                "label": b.get("label") or "",
+                "session_count": b.get("session_count", 0),
+                "unresponsive": bool(b.get("unresponsive", False)),
+            }
+            for b in browsers
+        ]
+        if not browsers:
+            raise OJError(
+                "No browsers are connected to the bsk daemon. Open a browser with the BrowserSkill extension enabled and retry.",
+                code="bsk_no_browser",
+                details={"browsers": []},
+            )
+
+        if self.bsk_browser:
+            req = self.bsk_browser.strip()
+            for b in browsers:
+                if b.get("instance_id") == req or (b.get("label") and b.get("label") == req):
+                    return b.get("instance_id") or req
+
+            req_lower = req.lower()
+            name_matches = [
+                b for b in browsers if str(b.get("browser_name") or "").lower() == req_lower
+            ]
+            if len(name_matches) == 1:
+                return name_matches[0].get("instance_id")
+            if len(name_matches) > 1:
+                matched_summaries = [
+                    {
+                        "instance_id": b.get("instance_id"),
+                        "browser_name": b.get("browser_name"),
+                        "browser_version": b.get("browser_version"),
+                        "label": b.get("label") or "",
+                        "session_count": b.get("session_count", 0),
+                        "unresponsive": bool(b.get("unresponsive", False)),
+                    }
+                    for b in name_matches
+                ]
+                raise OJError(
+                    f"Multiple '{req}' browser instances are connected to bsk. "
+                    "Ask the user to choose one and pass --bsk-browser <instance_id|label>.",
+                    code="bsk_multiple_browsers",
+                    details={"requested": req, "browsers": matched_summaries},
+                )
+            raise OJError(
+                f"Requested bsk browser '{req}' was not found among connected browsers.",
+                code="bsk_browser_not_found",
+                details={"requested": req, "browsers": summaries},
+            )
+
+        if len(browsers) > 1:
+            raise OJError(
+                "Multiple browsers are connected to bsk. Ask the user which browser to use, "
+                "then re-run with --bsk-browser <instance_id|label|browser_name> "
+                "(or persist via `auth config --set-bsk-browser`).",
+                code="bsk_multiple_browsers",
+                details={"browsers": summaries},
+            )
+        return browsers[0].get("instance_id")
+
     def _ensure_bsk_session(self) -> None:
-        self._run_bsk(
-            ["open", "--scope", self.bsk_scope, f"{self.base_url}/home"],
-            timeout=30.0,
-        )
+        browser_id = self._resolve_bsk_browser()
+        args = ["open", "--scope", self.bsk_scope]
+        if browser_id:
+            args.extend(["--browser", browser_id])
+        args.extend([f"{self.base_url}/home", "--json"])
+        self._run_bsk(args, timeout=30.0)
 
     def _sync_bsk_context(self) -> Optional[str]:
         res = self._run_bsk(
             ["cooperate", "sync", "--scope", self.bsk_scope, "--settle", "--max-tokens", "256", "--json"],
             timeout=30.0,
         )
-        ctx = res.get("context_id") or res.get("context")
+        ctx = (res.get("context_id") or res.get("context")) if isinstance(res, dict) else None
         if isinstance(ctx, str) and ctx:
             self._bsk_context = ctx
             return ctx
@@ -337,7 +439,7 @@ class OJClient:
 
             try:
                 res = self._run_bsk(args, timeout=eval_timeout)
-                return res.get("value")
+                return res.get("value") if isinstance(res, dict) else res
             except OJError as exc:
                 msg_lower = exc.message.lower()
                 # Auto-recover from idle timeout / missing session by opening the OJ home page
@@ -920,6 +1022,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transport", choices=["direct", "bsk"], help="Transport mode (overrides config/env)")
     parser.add_argument("--base-url", help=f"OJ base URL (default: {DEFAULT_BASE_URL})")
     parser.add_argument("--bsk-scope", help=f"bsk caller scope (default: {DEFAULT_BSK_SCOPE})")
+    parser.add_argument(
+        "--bsk-browser",
+        help="bsk target browser instance_id, label, or browser_name (e.g. chrome, edge); overrides config/env OJ_BSK_BROWSER",
+    )
     parser.add_argument("--cookie", help="WebVPN/HTTP Cookie header for direct transport")
     parser.add_argument(
         "--session-file",
@@ -948,26 +1054,38 @@ def build_parser() -> argparse.ArgumentParser:
     auth_sub.add_parser("whoami", help="Fetch current user profile (GET /api/users/me/)")
     auth_sub.add_parser("status", help="Show local config and token TTL status")
 
-    p_cfg = auth_sub.add_parser("config", help="Persist default transport/base-url/bsk-scope/cookie")
+    p_cfg = auth_sub.add_parser("config", help="Persist default transport/base-url/bsk-scope/bsk-browser/cookie")
     p_cfg.add_argument("--set-transport", choices=["direct", "bsk"])
     p_cfg.add_argument("--set-base-url")
     p_cfg.add_argument("--set-bsk-scope")
-    p_cfg.add_argument("--set-cookie")
+    p_cfg.add_argument("--set-bsk-browser", help="Persist default bsk browser (pass empty string '' to clear)")
+    p_cfg.add_argument("--set-cookie", help="Persist WebVPN/HTTP Cookie header (pass empty string '' to clear)")
 
     # languages
     sub.add_parser("languages", help="List supported language slugs")
 
     # courses
-    p_courses = sub.add_parser("courses", help="List enrolled courses")
-    p_courses.add_argument("--scope", default="selected", choices=["selected", "available", "all"])
-    p_courses.add_argument("--page", type=int, default=1)
-    p_courses.add_argument("--page-size", type=int, default=50)
+    p_courses = sub.add_parser(
+        "courses",
+        help="List courses (paginated, ordered by -start_at; default scope=selected)",
+    )
+    p_courses.add_argument(
+        "--scope",
+        default="selected",
+        choices=["selected", "available", "all"],
+        help="Course visibility scope (default: selected)",
+    )
+    p_courses.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
+    p_courses.add_argument("--page-size", type=int, default=50, help="Items per page (default: 50)")
 
     # problem-sets
-    p_ps = sub.add_parser("problem-sets", help="List problem sets (assignments/experiments) in a course")
+    p_ps = sub.add_parser(
+        "problem-sets",
+        help="List problem sets in a course (single-page paginated; inspect `next` for more pages)",
+    )
     p_ps.add_argument("--course", type=int, required=True, help="Course ID")
     p_ps.add_argument("--category", help="Filter by category (e.g. assignment, experiment, exam)")
-    p_ps.add_argument("--page", type=int, default=1)
+    p_ps.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
 
     # problem-set (single detail: dual deadlines + conversion scheme)
     p_ps_one = sub.add_parser(
@@ -980,14 +1098,14 @@ def build_parser() -> argparse.ArgumentParser:
     # deadlines (course-wide dual deadlines & optional conversion schemes)
     p_dl = sub.add_parser(
         "deadlines",
-        help="List dual deadlines (stats_deadline & end_at) for all problem sets in a course",
+        help="Auto-paginate all visible problem sets in a course and list dual deadlines (+08:00, backend order)",
     )
     p_dl.add_argument("--course", type=int, required=True, help="Course ID")
     p_dl.add_argument("--category", help="Filter by category (e.g. assignment, experiment, exam)")
     p_dl.add_argument(
         "--with-scheme",
         action="store_true",
-        help="Also fetch per-set detail to include score_convert_scheme and score_pass_raw",
+        help="Also fetch per-set detail to include score_convert_scheme and score_pass_raw (otherwise null)",
     )
 
     # rank (current user's course & class rank summary only, without full leaderboard)
@@ -1000,12 +1118,12 @@ def build_parser() -> argparse.ArgumentParser:
     # score (course score overview)
     p_score = sub.add_parser(
         "score",
-        help="Show course score overview (overall grade, AC rate, on-time rate, per-set grades)",
+        help="Show course score overview (note: backend returns stats_deadline in UTC +00:00)",
     )
     p_score.add_argument("--course", type=int, required=True, help="Course ID")
     p_score.add_argument("--mine", action="store_true", help="Filter to only the current logged-in user")
-    p_score.add_argument("--page", type=int, default=1)
-    p_score.add_argument("--page-size", type=int, default=50)
+    p_score.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
+    p_score.add_argument("--page-size", type=int, default=50, help="Items per page (default: 50)")
 
     # problems
     p_probs = sub.add_parser("problems", help="List problems in a course problem set")
@@ -1047,8 +1165,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--course", type=int, required=True, help="Course ID")
     p_list.add_argument("--problem-set", type=int, help="Optional problem set ID")
     p_list.add_argument("--problem", type=int, help="Optional problem ID filter")
-    p_list.add_argument("--page", type=int, default=1)
-    p_list.add_argument("--page-size", type=int, default=20)
+    p_list.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
+    p_list.add_argument("--page-size", type=int, default=20, help="Items per page (default: 20)")
 
     return parser
 
@@ -1065,6 +1183,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             transport=args.transport,
             base_url=args.base_url,
             bsk_scope=args.bsk_scope,
+            bsk_browser=args.bsk_browser,
             cookie=args.cookie,
         )
 
@@ -1117,6 +1236,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     store.data["base_url"] = args.set_base_url.rstrip("/")
                 if args.set_bsk_scope:
                     store.data["bsk_scope"] = args.set_bsk_scope
+                if args.set_bsk_browser is not None:
+                    store.data["bsk_browser"] = args.set_bsk_browser or None
                 if args.set_cookie is not None:
                     store.data["cookie"] = args.set_cookie or None
                 store.save()
@@ -1125,6 +1246,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "transport": store.data.get("transport"),
                         "base_url": store.data.get("base_url"),
                         "bsk_scope": store.data.get("bsk_scope"),
+                        "bsk_browser": store.data.get("bsk_browser"),
                         "has_cookie": bool(store.data.get("cookie")),
                     },
                     as_json,
@@ -1135,6 +1257,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "transport": client.transport,
                     "base_url": client.base_url,
                     "bsk_scope": client.bsk_scope,
+                    "bsk_browser": client.bsk_browser,
                     "has_cookie": bool(client.cookie),
                     "has_access_token": bool(store.data.get("access_token")),
                     "access_ttl_seconds": jwt_remaining_seconds(store.data.get("access_token")),
